@@ -1,0 +1,72 @@
+# Runs the pre-built image (no build section). Load it first:
+#   gunzip -c kafka-mcp_0.1.10_amd64.tar.gz | docker load
+# Then:
+#   docker compose up -d
+#
+# MCP endpoint: http://<docker-host>:8000/mcp  (streamable HTTP)
+# Containers on the "kafka" network reach it at http://kafka-mcp:8000/mcp
+
+services:
+  kafka-mcp:
+    image: kafka-mcp:0.1.10
+    container_name: kafka-mcp
+    platform: linux/amd64
+    restart: unless-stopped
+
+    # Cluster settings, SSH user, security, safety guards ... (see .env.example)
+    env_file:
+      - .env
+    # Container-specific values; these win over .env.
+    environment:
+      KAFKA_MCP_TRANSPORT: http
+      KAFKA_MCP_HTTP_HOST: 0.0.0.0
+      KAFKA_MCP_HTTP_PORT: "8000"
+      KAFKA_MCP_LOG_DIR: /app/logs
+      # KAFKA_MCP_SSH_KEY_PATH: /home/app/.ssh/id_rsa
+
+    # The server has no authentication of its own and can change cluster configs,
+    # so it is published on localhost only. Use "8000:8000" to expose it to other
+    # hosts only on a trusted network.
+    ports:
+      - "8000:8000"
+
+    volumes:
+      # SSH key + known_hosts for ak01-03, read-only. The container runs as
+      # uid 10001, so prepare the folder once (see README "Docker"):
+      #   mkdir -p ssh logs
+      #   sudo install -o 10001 -g 10001 -m 600 ~/.ssh/id_rsa ssh/id_rsa
+      #   sudo install -o 10001 -g 10001 -m 644 ~/.ssh/known_hosts ssh/known_hosts
+      - ./ssh:/home/app/.ssh:ro
+      # Rolling log files (10 x 10 MB) survive container restarts.
+      #   sudo chown 10001:10001 logs
+      - ./logs:/app/logs
+      # Generated SCRAM passwords (<user>.scram, mode 600), written by create_scram_user /
+      # set_scram_password and never shown to the agent. Read them here on the host:
+      #   mkdir -m 700 secrets && sudo chown 10001:10001 secrets
+      - ./secrets:/app/secrets
+      # CA (PEM) that signed the brokers' TLS certificates, read-only. Must exist
+      # before "up" and be readable by uid 10001:
+      #   sudo setfacl -m u:10001:r /var/ssl/private/ca.pem
+      # .env: KAFKA_MCP_SSL_CA_LOCATION=/app/certs/ca.pem
+      - /var/ssl/private/ca.pem:/app/certs/ca.pem:ro
+
+    # Uncomment if ak0x.stnl.com is not resolvable by the Docker host's DNS.
+    # extra_hosts:
+    #   - "ak01.stnl.com:10.0.0.11"
+    #   - "ak02.stnl.com:10.0.0.12"
+    #   - "ak03.stnl.com:10.0.0.13"
+
+    networks:
+      - kafka
+
+    # stderr goes to docker logs too; cap it so it doesn't grow unbounded.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  kafka:
+    name: kafka        # fixed name (no "<project>_" prefix)
+    driver: bridge

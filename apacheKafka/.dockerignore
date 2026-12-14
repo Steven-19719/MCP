@@ -1,0 +1,11 @@
+# Keep secrets, local state and build output out of the image.
+.env
+logs/
+.venv/
+**/__pycache__/
+**/*.pyc
+*.tar.gz
+.git/
+.DS_Store
+ssh/
+secrets/

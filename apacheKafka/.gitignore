@@ -1,0 +1,9 @@
+.env
+logs/
+__pycache__/
+*.pyc
+.venv/
+ssh/
+*.tar.gz
+secrets/
+reference/
