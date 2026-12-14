@@ -1,114 +1,193 @@
 # Hermes cron jobs
+Two unattended Hermes Agent jobs that watch the Kafka cluster through the `kafka` MCP server and post to Discord: `kafka-health-watch` and `kafka-auto-rebalance`.
 
-Two jobs: `kafka-health-watch` (below) and `kafka-auto-rebalance` (further down).
+&nbsp;
 
-## kafka-health-watch
+## Contents
+- [Workflow](#workflow)
+- [Requirements](#requirements)
+- [Prerequisites](#prerequisites)
+- [Configuration](#configuration)
+- [Run](#run)
+- [Verify](#verify)
+- [Stop and Remove](#stop-and-remove)
+- [Troubleshooting](#troubleshooting)
 
-Every 5 minutes the Hermes agent checks the cluster through the `kafka` MCP tools, using
-the `kafka-admin` skill:
+&nbsp;
 
-- **Healthy:** replies `[SILENT]`, so nothing is posted.
-- **Broker down:** sets the cluster-wide default `min.insync.replicas` to `1` (dry run
-  first, then apply), so topics stay writable if another broker fails, and posts a report.
-- **Healthy again** (all brokers live, no under-replicated partitions) while the default
-  is `1`: restores it to `2` and posts a RECOVERED report.
-- **Degraded** (URP, offline, under-min-ISR, quorum problems): posts a report and changes
-  nothing.
-- **Recovery question:** when a broker is missing or a controller lags/is gone, the
-  report ends with `Recover? reply "recover aki02 broker"` (one line per down process).
-  The job never restarts anything itself, since nobody can answer inside an unattended
-  run. Your reply in Discord starts a normal Hermes session, which follows Recipe D of the
-  `kafka-admin` skill: it confirms the process is down, dry-runs `restart_node_service`
-  (must report `mode: recovery`), restarts that one process and waits until it is healthy.
+## Workflow
 
-Both changes use `alter_broker_config` without `broker_id`, which is the same as
-`kafka-configs.sh --entity-type brokers --entity-default --alter --add-config min.insync.replicas=<n>`.
-The job never runs that script itself.
+```mermaid
+flowchart LR
+    G[Hermes gateway<br>scheduler] --> J[Cron job prompt<br>+ skill]
+    J -- "MCP tools only" --> M[kafka-mcp<br>server-side guards]
+    M --> K[Kafka cluster / Prometheus]
+    J -- "report or [SILENT]" --> D[Discord]
+    D -- "reply: recover … / rebalance partitions" --> S[Interactive Hermes session]
+```
 
-Topics with their own `min.insync.replicas` override ignore the cluster default, and the
-job does not check for them.
+| Job | Schedule | Skill | Changes it makes by itself | Only reports / asks |
+|---|---|---|---|---|
+| `kafka-health-watch` | every 5 min | `kafka-admin` | Broker missing → cluster default `min.insync.replicas` `1`; healthy again → `2` | URP, offline, under-min-ISR, quorum problems; asks `Recover? reply "recover <host> broker"` |
+| `kafka-auto-rebalance` | every 15 min | `kafka-rebalance` | Traffic gap > 20% → applies a **leaders** plan (no data copied) | Disk gap → asks `Move data? reply "rebalance partitions"`; `scale_up`, `none_possible`, no Prometheus data |
+
+- Nothing to report → the job replies `[SILENT]` and nothing is posted.
+- Jobs never restart processes or move data. Your Discord reply starts a normal Hermes session that does it after a dry run (skill Recipe D / Recipe C).
+- Rebalance rules: [`../REBALANCE.md`](../REBALANCE.md).
 
 | File | Purpose |
 |---|---|
-| `kafka-health-watch.prompt.md` | the job prompt (restrictions, procedure, report format) |
-| `create-job.sh` | creates the job with `--skill kafka-admin --deliver discord` |
-| `kafka-auto-rebalance.prompt.md` | the rebalance job prompt |
-| `create-rebalance-job.sh` | creates it with `--skill kafka-rebalance --deliver discord` |
+| `kafka-health-watch.prompt.md` | Health job prompt: allowed tools, procedure, report format |
+| `create-job.sh` | Creates `kafka-health-watch` |
+| `kafka-auto-rebalance.prompt.md` | Rebalance job prompt |
+| `create-rebalance-job.sh` | Creates `kafka-auto-rebalance` |
 
-### Prerequisites
+&nbsp;
 
-- Hermes gateway running (`hermes gateway install` or `hermes gateway`). Without it no job fires.
-- `kafka` MCP server configured in `~/.hermes/config.yaml`; `hermes mcp test kafka` passes.
-- `kafka-admin` skill installed in Hermes (from `../hermes-skill/kafka-admin`).
-- MCP server `.env`: `KAFKA_MCP_READ_ONLY=false`, and `min.insync.replicas` allowed in
-  `KAFKA_MCP_ALLOWED_DYNAMIC_CONFIGS`. Otherwise the job can only report.
-- For recovery replies: `KAFKA_MCP_ALLOW_RESTART=true`, the SSH user's sudo rule, and
-  Hermes answering your Discord messages in that channel (not only delivering cron output).
-- Discord connected to Hermes with `DISCORD_HOME_CHANNEL` set, or set
-  `DELIVER="discord:#your-channel"` when running the script.
+## Requirements
 
-### Install and test
-
-```bash
-./create-job.sh --paused                 # create without scheduling
-hermes cron run kafka-health-watch       # one run now; a healthy cluster -> [SILENT]
-hermes cron runs kafka-health-watch      # check the output (~/.hermes/cron/output/<job_id>/)
-hermes cron resume kafka-health-watch    # start the 5-minute schedule
+```text
+OS:     Linux (the Hermes host)
+Tools:  bash, Hermes Agent with the gateway running, Discord connected to Hermes
+Server: kafka-mcp deployed and registered in Hermes as "kafka" (see ../README.md)
+Skills: kafka-admin, kafka-rebalance (from ../hermes-skill/)
 ```
 
-After editing the prompt, apply it with
-`hermes cron edit <job_id> --prompt "$(cat kafka-health-watch.prompt.md)"`.
+&nbsp;
 
-### Note on restoring
+## Prerequisites
 
-The job cannot tell who set the default to `1`. Whenever the cluster is healthy and the
-default is `1`, it restores `2`, even if an admin set `1` on purpose. To keep `1`, pause
-the job first (`hermes cron pause kafka-health-watch`).
-
-## kafka-auto-rebalance
-
-Every 15 minutes the agent checks broker load with the `kafka-rebalance` skill and the
-rules in [`../REBALANCE.md`](../REBALANCE.md):
-
-- **Nothing changed and nothing for a person to do** (balanced, unhealthy cluster, data
-  still moving, inside the cooldown, no useful plan): `[SILENT]`, so nothing is posted.
-  Health problems are `kafka-health-watch`'s job.
-- **Traffic gap above 20%** (`rebalance_leaders`): proposes a **leaders** plan and applies it
-  without asking (dry run first). Only the replica order changes, so no data is copied;
-  the server then runs a preferred leader election. Posts REBALANCED with the moves.
-- **Disk gap with movable partitions** (`move_partitions`): posts the plan and asks
-  `Move data? reply "rebalance partitions"`. Data moves are never applied unattended;
-  your reply starts an interactive session (skill Recipe C: dry run, your yes, then a
-  throttled copy).
-- **Saturated brokers** (`scale_up`), **disk uneven but nothing can move**
-  (`none_possible`), **no Prometheus data**: posts a report, changes nothing.
-
-Server-side guards apply to every caller, cron or not: `KAFKA_MCP_ALLOW_REBALANCE` must be
-`true`; the cluster must be healthy; no reassignment may be in progress; 30 minutes
-cooldown between applied plans, so at most one plan every other run (stored in `logs/rebalance-state.json`, so it survives a
-container restart); at most 10 moves per plan; a plan is valid for 15 minutes and is
-refused if any of its partitions changed meanwhile; internal topics (`__consumer_offsets`
-...) never move.
-
-The job is stateless: a lasting condition (`scale_up`, `none_possible`, a data move you do
-not want) is posted every 15 minutes until it changes. Pause the job or adjust the rule
-settings in `.env` (see `REBALANCE.md`) if that is too noisy.
-
-### Prerequisites
-
-- Everything listed for `kafka-health-watch`, plus the `kafka-rebalance` skill installed
-  in Hermes (from `../hermes-skill/kafka-rebalance`).
-- MCP server `.env`: `KAFKA_MCP_PROMETHEUS_URL` set, `KAFKA_MCP_ALLOW_REBALANCE=true`
-  (otherwise the job can only report), `KAFKA_MCP_READ_ONLY=false`.
-
-### Install and test
-
-```bash
-./create-rebalance-job.sh --paused       # create without scheduling
-hermes cron run kafka-auto-rebalance     # one run now; a balanced cluster -> [SILENT]
-hermes cron runs kafka-auto-rebalance    # check the output
-hermes cron resume kafka-auto-rebalance  # start the 15-minute schedule
+### Hermes host
+```sh
+# Gateway runs the scheduler; without it no job fires
+$ hermes gateway install
+# MCP server reachable
+$ hermes mcp test kafka
+# Skills installed
+$ cd <repo>/apacheKafka
+$ mkdir -p ~/.hermes/skills
+$ cp -r hermes-skill/kafka-admin hermes-skill/kafka-rebalance ~/.hermes/skills/
 ```
 
-To stop automatic leader moves at once without touching Hermes, set
-`KAFKA_MCP_ALLOW_REBALANCE=false` and `docker compose up -d`: the job then only reports.
+### kafka-mcp server (`.env` on the MCP host)
+| Setting | Value | Needed by |
+|---|---|---|
+| `KAFKA_MCP_READ_ONLY` | `false` | both jobs |
+| `KAFKA_MCP_ALLOWED_DYNAMIC_CONFIGS` | `[]`, or a list containing `"min.insync.replicas"` | `kafka-health-watch` |
+| `KAFKA_MCP_ALLOW_RESTART` | `true` | `recover …` replies |
+| `KAFKA_MCP_PROMETHEUS_URL` | `http://<prometheus host>:9090` | `kafka-auto-rebalance` |
+| `KAFKA_MCP_ALLOW_REBALANCE` | `true` | `kafka-auto-rebalance` |
+
+Apply `.env` changes on the MCP host:
+```sh
+$ docker compose up -d --force-recreate
+```
+
+***Note: Without these settings the jobs still run but can only report. For `recover …` replies, Hermes must also answer your messages in that Discord channel, not only deliver cron output.***
+
+&nbsp;
+
+## Configuration
+
+Set by script options and environment variables. Schedule, job name and skill are fixed in each script.
+
+| Parameter | Description | Allowed values | Default | Required |
+|---|---|---|---|---|
+| `--paused` | Create the job without scheduling runs | flag | not set | No |
+| `DELIVER` | Where the report is posted | `discord` / `discord:#<channel>` | `discord` | No |
+
+Fixed values:
+
+| Script | Job name | Schedule | Skill |
+|---|---|---|---|
+| `create-job.sh` | `kafka-health-watch` | `every 5m` | `kafka-admin` |
+| `create-rebalance-job.sh` | `kafka-auto-rebalance` | `every 15m` | `kafka-rebalance` |
+
+`DELIVER=discord` posts to the Hermes Discord home channel (`DISCORD_HOME_CHANNEL`). Other arguments are passed through to `hermes cron create`.
+
+&nbsp;
+
+## Run
+
+```sh
+$ cd <repo>/apacheKafka/hermesCronJob
+$ chmod +x ./create-job.sh ./create-rebalance-job.sh
+```
+
+### kafka-health-watch
+```sh
+# Create without scheduling
+$ ./create-job.sh --paused
+# One run now; a healthy cluster returns [SILENT]
+$ hermes cron run kafka-health-watch
+# Start the 5-minute schedule
+$ hermes cron resume kafka-health-watch
+```
+
+### kafka-auto-rebalance
+```sh
+# Create without scheduling
+$ ./create-rebalance-job.sh --paused
+# One run now; a balanced cluster returns [SILENT]
+$ hermes cron run kafka-auto-rebalance
+# Start the 15-minute schedule
+$ hermes cron resume kafka-auto-rebalance
+```
+
+Post to a specific channel instead of the home channel:
+```sh
+$ DELIVER="discord:#<channel>" ./create-job.sh --paused
+```
+
+Apply an edited prompt to an existing job:
+```sh
+$ hermes cron edit <job_id> --prompt "$(cat kafka-health-watch.prompt.md)"
+```
+
+&nbsp;
+
+## Verify
+
+```sh
+# Both jobs listed with their schedules
+$ hermes cron list
+# Output of past runs (stored in ~/.hermes/cron/output/<job_id>/)
+$ hermes cron runs kafka-health-watch
+$ hermes cron runs kafka-auto-rebalance
+```
+
+Expected on a healthy, balanced cluster: each run ends with `[SILENT]` and nothing is posted to Discord.
+
+&nbsp;
+
+## Stop and Remove
+
+```sh
+$ hermes cron pause kafka-health-watch
+$ hermes cron pause kafka-auto-rebalance
+```
+
+Stop automatic leader moves without touching Hermes (MCP host; the job then only reports):
+```sh
+# In .env: KAFKA_MCP_ALLOW_REBALANCE=false
+$ docker compose up -d --force-recreate
+```
+
+&nbsp;
+
+## Troubleshooting
+
+1. No job ever runs.<br>
+   Fix: the Hermes gateway is not running; `hermes gateway install` (or `hermes gateway`).
+2. Report `KAFKA WATCH ERROR: kafka-admin skill not available` / `KAFKA REBALANCE ERROR: kafka-rebalance skill not available`.<br>
+   Fix: install the skill (see [Prerequisites](#hermes-host)) and run the job once with `hermes cron run <job name>`.
+3. Report says a change is disabled (`... is disabled (set KAFKA_MCP_ALLOW_...=true)`) or read-only.<br>
+   Fix: set the value from the [server table](#kafka-mcp-server-env-on-the-mcp-host), then `docker compose up -d --force-recreate`.
+4. The health job set `min.insync.replicas` back to `2` although an admin set `1` on purpose.<br>
+   Fix: expected; the job cannot tell who set it. Pause it first: `hermes cron pause kafka-health-watch`.
+5. A topic still rejects writes with one broker down.<br>
+   Fix: that topic has its own `min.insync.replicas` override, which ignores the cluster default; the job does not check overrides.
+6. The same `scale_up` / `none_possible` / data-move report every 15 minutes.<br>
+   Fix: expected, the job is stateless. Pause it or adjust the rule settings in `.env` (see [`../REBALANCE.md`](../REBALANCE.md)).
+7. Rebalance job reports no data.<br>
+   Fix: `KAFKA_MCP_PROMETHEUS_URL` is empty or Prometheus has no JMX exporter metrics; see Troubleshooting in [`../README.md`](../README.md).

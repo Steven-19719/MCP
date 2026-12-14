@@ -6,6 +6,18 @@ hosts (production: `aki01/aki02/aki03.stnl.com`, each with a broker **and** a co
 or on dedicated broker and controller hosts. User-facing docs are in `README.md`; this file covers what you need
 to change the code safely.
 
+## Docs
+
+- `README.md` and `hermesCronJob/README.md` follow the `readme-construct` skill
+  (`/workspace/.claude/skills/readme-construct`): fixed section order, copy-paste commands,
+  config tables, minimal prose. Linux (Red Hat family, `dnf`) commands only; no macOS/Windows.
+  Keep the short "Workflow" section at the top of each (agent → MCP → cluster data flow).
+- The README is a runbook: tool details live in `TOOLS.md`, rebalance rules in
+  `REBALANCE.md`, job behaviour in `hermesCronJob/README.md`. Don't add tool tables or
+  guard descriptions back to `README.md`.
+- The image tag (`kafka-mcp:0.1.10`) appears in `docker-compose.yml` and in the
+  README's Deploy and Stop and Remove commands. Bump it everywhere together.
+
 ## Commands
 
 ```bash
@@ -20,8 +32,8 @@ async def m():
     async with Client(mcp) as c: print([t.name for t in await c.list_tools()])
 asyncio.run(m())"
 
-docker build --platform linux/amd64 -t kafka-mcp:0.1.0 .
-docker save kafka-mcp:0.1.0 | gzip > kafka-mcp_0.1.0_amd64.tar.gz
+docker build --platform linux/amd64 -t kafka-mcp:0.1.10 .
+docker save kafka-mcp:0.1.10 | gzip > kafka-mcp_0.1.10_amd64.tar.gz
 ```
 
 There is no test suite yet. The dev environment has no Kafka cluster and no Docker, so
@@ -37,7 +49,10 @@ replace `server.prometheus.query` with a function returning
 
 - `settings.py`: a single `KafkaMCPSettings` (pydantic-settings, prefix `KAFKA_MCP_`,
   loaded from `.env` or env vars, cached by `get_settings()`). Every new knob goes here
-  **and** in `.env.example` **and** in the README config table if it is user-facing.
+  **and** in `.env.example`; add it to the README Configuration table only if users
+  normally change it (the table ends with "Other parameters: see `.env.example`"). A new
+  `KAFKA_MCP_ALLOW_*` switch a cron job needs also goes in the server table of
+  `hermesCronJob/README.md`.
 - `kafka_admin.py`: everything over the **broker** listener via confluent-kafka
   `AdminClient` (topic/broker configs, metadata, health, creating/deleting topics,
   partitions, ACLs, SCRAM credentials). Batch calls return `{item: None | error text}`.
